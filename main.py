@@ -1,243 +1,307 @@
 import os
-import sys
-
-sys.setrecursionlimit(10000)
+from math import ceil
 
 
-def solve_one(U, subsets):
-    freq = [0] * U
-    for lst in subsets:
-        for e in lst:
-            freq[e] += 1
-    if 0 in freq:
-        return -1
-    # Renumber elements rarest-first: the least significant uncovered bit is
-    # then (nearly) the element with fewest covering subsets, which is both
-    # the branching element and the first packing element.
-    order = sorted(range(U), key=freq.__getitem__)
-    mp = [0] * U
-    for new, old in enumerate(order):
-        mp[old] = new
+def solve(U, masks):
     full = (1 << U) - 1
-    seen = set()
-    pairs = []
-    for lst in subsets:
-        if not lst:
-            continue
-        rem = [mp[e] for e in lst]
-        mask = 0
-        for e in rem:
-            mask |= 1 << e
-        if mask not in seen:
-            seen.add(mask)
-            pairs.append((mask, rem))
-    if full in seen:
-        return 1
-    pairs.sort(key=lambda p: p[0].bit_count(), reverse=True)
-    masks = [p[0] for p in pairs]
-    M = len(masks)
-    sizes = [s.bit_count() for s in masks]
-    # lb_size[p]: fewest largest subsets whose sizes sum to at least p.
-    lb_size = [0] * (U + 1)
-    acc = 0
-    t = 0
-    for p in range(1, U + 1):
-        while acc < p:
-            acc += sizes[t]
-            t += 1
-        lb_size[p] = t
-    cover = [[] for _ in range(U)]      # element -> [(subset index, mask)]
-    cover_i = [[] for _ in range(U)]    # element -> [subset index]
-    conflict = [0] * U                  # element -> union of subsets holding it
-    expanded = [0] * U                  # element -> SWAR unit per subset holding it
-    counter0 = 0                        # SWAR: byte i = size of subset i
-    for i, (mask, rem) in enumerate(pairs):
-        counter0 |= sizes[i] << (8 * i)
-        unit = 1 << (8 * i)
-        for e in rem:
-            cover[e].append((i, mask))
-            cover_i[e].append(i)
-            conflict[e] |= mask
-            expanded[e] |= unit
-    clear = [~(0xFF << (8 * i)) for i in range(M)]
-
-    # Greedy upper bound, gains read from the SWAR counter bytes.
-    unc = full
-    counter = counter0
-    ub = 0
-    while unc:
-        raw = counter.to_bytes(M, "little")
-        g = masks[raw.index(max(raw))] & unc
-        unc &= ~g
-        m = g
-        while m:
-            b = m & -m
-            counter -= expanded[b.bit_length() - 1]
-            m ^= b
-        ub += 1
-
-    # Root packing bound: elements pairwise sharing no subset.
-    cnt = 0
-    rest = full
-    while rest:
-        b = rest & -rest
-        cnt += 1
-        rest &= ~conflict[b.bit_length() - 1]
-    lb = lb_size[U] if lb_size[U] > cnt else cnt
-    if lb >= ub:
-        return ub
-
-    fail = {}
-    fail_get = fail.get
-
-    # Decision search: can `unc` be covered by d subsets, given the banned
-    # subset indices?  `counter` is the SWAR gain counter for `unc`
-    # (byte i = |subset i & unc|); `clearmask` zeroes banned bytes in it.
-    # Branching picks the rarest uncovered element; sibling branches ban the
-    # earlier candidates, partitioning covers by their first candidate used.
-    def dfs(unc, d, counter, banned, clearmask):
-        if not unc:
-            return True
-        if d == 0:
-            return False
-        pop = unc.bit_count()
-        if lb_size[pop] > d:
-            return False
-        key = unc | (banned << 40)
-        prev = fail_get(key, -1)
-        if prev >= d:
-            return False
-        # Packing bound: elements pairwise sharing no subset.
-        P = []
-        rest = unc
-        while rest:
-            b = rest & -rest
+    union = 0
+    for m in masks:
+        union |= m
+    if union != full:
+        return -1
+    masks = list({m for m in masks if m})
+    ans = 0
+    target = full
+    # Reductions: drop dominated subsets; take essential subsets.
+    while True:
+        masks = list({m & target for m in masks if m & target})
+        masks.sort(key=int.bit_count, reverse=True)
+        keep = []
+        by_first = [[] for _ in range(U)]
+        for m in masks:
+            e0 = (m & -m).bit_length() - 1
+            if any(m | k == k for k in by_first[e0]):
+                continue
+            keep.append(m)
+            mm = m
+            while mm:
+                b = mm & -mm
+                by_first[b.bit_length() - 1].append(m)
+                mm ^= b
+        masks = keep
+        if not target:
+            return ans
+        cnt = [0] * U
+        sub_of = [0] * U
+        for i, m in enumerate(masks):
+            mm = m
+            while mm:
+                b = mm & -mm
+                e = b.bit_length() - 1
+                cnt[e] += 1
+                sub_of[e] |= 1 << i
+                mm ^= b
+        take = 0
+        tt = target
+        while tt:
+            b = tt & -tt
             e = b.bit_length() - 1
-            P.append(e)
-            if len(P) > d:
-                if d > prev:
-                    fail[key] = d
-                return False
-            rest &= ~conflict[e]
-        # Dynamic bounds from the SWAR gain counter (banned bytes zeroed).
-        # pref[t] = sum of the t largest gains; the d largest must reach pop.
-        raw = (counter & clearmask).to_bytes(M, "little")
-        pref = [0]
-        need = d
-        v = max(raw)
-        while need:
-            c = raw.count(v)
-            if c:
-                take = c if c < need else need
-                for _ in range(take):
-                    pref.append(pref[-1] + v)
-                need -= take
-            v -= 1
-            if v < 0:
-                while need:
-                    pref.append(pref[-1])
-                    need -= 1
-        if pref[d] < pop:
-            if d > prev:
-                fail[key] = d
-            return False
-        # Packing elements need distinct subsets, each gaining at most the
-        # largest gain of a subset holding that element; the remaining
-        # d - |P| subsets gain at most the largest gains overall.
-        tot = pref[d - len(P)]
-        for e in P:
-            tot += max(map(raw.__getitem__, cover_i[e]))
-            if tot >= pop:
-                break
-        if tot < pop:
-            if d > prev:
-                fail[key] = d
-            return False
-        cand = []
-        g2i = {}
-        for i, s in cover[(unc & -unc).bit_length() - 1]:
-            if banned >> i & 1:
-                continue
-            g = s & unc
-            if g not in g2i:
-                g2i[g] = i
-                cand.append(g)
-        cand.sort(key=int.bit_count, reverse=True)
-        kept = []
-        nd = d - 1
-        ban = banned
-        cm = clearmask
-        for g in cand:
-            dominated = False
-            for k in kept:
-                if g | k == k:
-                    dominated = True
-                    break
-            if dominated:
-                continue
-            kept.append(g)
-            c = counter
-            m = g
-            while m:
-                b = m & -m
-                c -= expanded[b.bit_length() - 1]
-                m ^= b
-            if dfs(unc & ~g, nd, c, ban, cm):
-                return True
-            i = g2i[g]
-            ban |= 1 << i
-            cm &= clear[i]
-        if d > prev:
-            fail[key] = d
-        return False
+            if cnt[e] == 1:
+                take |= sub_of[e]
+            tt ^= b
+        if not take:
+            break
+        i = 0
+        t = take
+        while t:
+            if t & 1:
+                target &= ~masks[i]
+                ans += 1
+            t >>= 1
+            i += 1
+        if not target:
+            return ans
+    # Renumber remaining elements rarest-first (cnt from the loop above).
+    elems = []
+    tt = target
+    while tt:
+        b = tt & -tt
+        elems.append(b.bit_length() - 1)
+        tt ^= b
+    elems.sort(key=lambda e: cnt[e])
+    n = len(elems)
+    remap = [0] * U
+    for i, e in enumerate(elems):
+        remap[e] = 1 << i
+    nm = []
+    sizes = []
+    neigh = [0] * n
+    elem_subs = [[] for _ in range(n)]
+    for m in masks:
+        x = 0
+        mm = m
+        while mm:
+            b = mm & -mm
+            x |= remap[b.bit_length() - 1]
+            mm ^= b
+        if not x:
+            continue
+        i = len(nm)
+        nm.append(x)
+        sizes.append(x.bit_count())
+        mm = x
+        while mm:
+            b = mm & -mm
+            e = b.bit_length() - 1
+            neigh[e] |= x
+            elem_subs[e].append(i)
+            mm ^= b
+    masks = nm
+    maxsize = max(sizes)
+    for e in range(n):
+        elem_subs[e].sort(key=lambda i: -sizes[i])
+    full = (1 << n) - 1
+    # Lower bounds: packing, largest sizes, fractional weights.
+    c = 0
+    u = full
+    while u:
+        e = (u & -u).bit_length() - 1
+        c += 1
+        u &= ~neigh[e]
+    lb = c
+    ss = sorted(sizes, reverse=True)
+    acc = 0
+    k = 0
+    while acc < n:
+        acc += ss[k]
+        k += 1
+    if k > lb:
+        lb = k
+    w = [1.0 / max(sizes[i] for i in elem_subs[e]) for e in range(n)]
+    wb = ceil(sum(w) - 1e-9)
+    if wb > lb:
+        lb = wb
+    # SWAR setup: subset gains for all subsets at once from 64-bit slots
+    # of one big int (used by the greedy bound and the exact search).
+    M = len(masks)
+    packed = 0
+    for i, m in enumerate(masks):
+        packed |= m << (64 * i)
+    rep = sum(1 << (64 * i) for i in range(M))
 
-    full_clear = (1 << (8 * M)) - 1
-    for k in range(lb, ub):
-        if dfs(full, k, counter0, 0, full_clear):
-            return k
-    return ub
+    def const(pat):
+        return int.from_bytes(pat * M, "little")
+
+    M1 = const(b"\x55" * 8)
+    M2 = const(b"\x33" * 8)
+    M3 = const(b"\x0f" * 8)
+    M4 = const(b"\xff\x00" * 4)
+    M5 = const(b"\xff\xff\x00\x00" * 2)
+    M6 = const(b"\xff\xff\xff\xff\x00\x00\x00\x00")
+
+    def gains_bytes(unc):
+        x = packed & (unc * rep)
+        x = x - ((x >> 1) & M1)
+        x = (x & M2) + ((x >> 2) & M2)
+        x = (x + (x >> 4)) & M3
+        x = (x + (x >> 8)) & M4
+        x = (x + (x >> 16)) & M5
+        x = (x + (x >> 32)) & M6
+        return x.to_bytes(8 * M, "little")[::8]
+
+    # Greedy upper bound with redundant-subset removal.
+    unc = full
+    chosen = []
+    while unc:
+        gb = gains_bytes(unc)
+        bi = gb.index(max(gb))
+        chosen.append(bi)
+        unc &= ~masks[bi]
+    cover_cnt = [0] * n
+    for i in chosen:
+        mm = masks[i]
+        while mm:
+            b = mm & -mm
+            cover_cnt[b.bit_length() - 1] += 1
+            mm ^= b
+    ub = 0
+    for i in reversed(chosen):
+        mm = masks[i]
+        red = True
+        while mm:
+            b = mm & -mm
+            if cover_cnt[b.bit_length() - 1] < 2:
+                red = False
+                break
+            mm ^= b
+        if red:
+            mm = masks[i]
+            while mm:
+                b = mm & -mm
+                cover_cnt[b.bit_length() - 1] -= 1
+                mm ^= b
+        else:
+            ub += 1
+    # Beam search for a cover smaller than the greedy bound: states are
+    # uncovered masks, expanded by subsets covering the rarest element.
+    if lb < ub:
+        elem_masks = [[masks[i] for i in elem_subs[e]] for e in range(n)]
+        width = 60
+        states = {full}
+        for level in range(1, ub):
+            new = set()
+            for s in states:
+                e = (s & -s).bit_length() - 1
+                for m in elem_masks[e]:
+                    new.add(s & ~m)
+            if 0 in new:
+                ub = level
+                break
+            if len(new) > width:
+                states = set(sorted(new, key=int.bit_count)[:width])
+            else:
+                states = new
+            if not states:
+                break
+    if lb >= ub:
+        return ans + ub
+    # Exact search: branch and bound below the beam upper bound,
+    # branching on the rarest uncovered element with sibling bans.
+    best = [ub]
+
+    def dfs(unc, depth, banned):
+        if not unc:
+            if depth < best[0]:
+                best[0] = depth
+            return
+        budget = best[0] - depth - 1
+        if budget < 0:
+            return
+        pc = unc.bit_count()
+        if pc > budget * maxsize:
+            return
+        gb = gains_bytes(unc)
+        mg = max(gb)
+        need = budget
+        s = 0
+        topb = 0
+        topb1 = 0
+        for v in range(mg, 0, -1):
+            c = gb.count(v)
+            if c >= need:
+                topb = s + v * need
+                topb1 = topb - v
+                break
+            s += v * c
+            need -= c
+        else:
+            topb = s
+            topb1 = s
+        if topb < pc:
+            return
+        # Packing bound, strengthened by the best gain covering each
+        # packed element (packing-plus-gains).
+        c = 0
+        gsum = 0
+        u = unc
+        while u:
+            e = (u & -u).bit_length() - 1
+            c += 1
+            if c > budget:
+                return
+            gsum += max(map(gb.__getitem__, elem_subs[e]))
+            u &= ~neigh[e]
+        if gsum + (budget - c) * mg < pc:
+            return
+        e = (unc & -unc).bit_length() - 1
+        ban = banned
+        for i in elem_subs[e]:
+            if (banned >> i) & 1:
+                continue
+            if pc - gb[i] > topb1:
+                ban |= 1 << i
+                continue
+            dfs(unc & ~masks[i], depth + 1, ban)
+            ban |= 1 << i
+            if best[0] == lb:
+                return
+
+    dfs(full, 0, 0)
+    return ans + best[0]
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    data = None
-    out_path = None
-    try:
-        names = [n for n in os.listdir(in_dir) if n.endswith(".in")]
-    except OSError:
-        names = []
-    if names:
-        name = names[0]
-        with open(os.path.join(in_dir, name), "rb") as f:
-            data = f.read()
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
-    else:
-        data = sys.stdin.buffer.read()
-    nums = list(map(int, data.split()))
-    if not nums:
+    indir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if not os.path.isdir(indir):
         return
+    name = None
+    for f in os.listdir(indir):
+        if f.endswith(".in"):
+            name = f
+            break
+    if name is None:
+        return
+    with open(os.path.join(indir, name), "rb") as fh:
+        nums = list(map(int, fh.read().split()))
+    out = []
     pos = 1
-    answers = []
     for _ in range(nums[0]):
         U = nums[pos]
         M = nums[pos + 1]
         pos += 2
-        subsets = []
+        masks = []
         for _ in range(M):
             k = nums[pos]
             pos += 1
-            subsets.append(nums[pos:pos + k])
-            pos += k
-        answers.append(str(solve_one(U, subsets)))
-    text = "\n".join(answers) + "\n"
-    if out_path is not None:
-        os.makedirs(out_dir, exist_ok=True)
-        with open(out_path, "w") as f:
-            f.write(text)
-    else:
-        sys.stdout.write(text)
+            m = 0
+            for _ in range(k):
+                m |= 1 << nums[pos]
+                pos += 1
+            masks.append(m)
+        out.append(str(solve(U, masks)))
+    with open(os.path.join(outdir, name[:-3] + ".out"), "w") as fh:
+        fh.write("\n".join(out) + "\n")
 
 
-if __name__ == "__main__":
-    main()
+main()
